@@ -50,3 +50,13 @@ export const DEMO_DATA_ENABLED: boolean = __DEV__ && true;
 // ============================================================
 export const STORIES_API_URL: string = 'https://cfzhkyjiai.execute-api.ap-south-1.amazonaws.com';
 export const STORIES_CDN_URL: string = 'https://lockin-stories-storiesbucket-eq2xoahs2wsv.s3.ap-south-1.amazonaws.com';
+
+/**
+ * Meta (Facebook) App ID used for "Share to Instagram Stories". Instagram
+ * only opens its story composer for apps that pass one. Leave empty and the
+ * Instagram button saves the video to Photos and opens Instagram instead.
+ */
+export const INSTAGRAM_APP_ID: string = '';
+
+/** Sessions stopped less than this long ago can still be resumed. */
+export const RESUME_WINDOW_MS = 15 * 60 * 1000;

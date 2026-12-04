@@ -6,6 +6,7 @@ import * as VideoThumbnails from 'expo-video-thumbnails';
 import { v4 as uuidv4 } from 'uuid';
 import { posthog } from '../lib/posthog';
 import * as Timelapse from '../lib/timelapseModule';
+import type { StoryMusic } from '../lib/appleMusic';
 import type { LocalSession } from './useSessionStore';
 
 const VIDEO_GALLERY_STORAGE_KEY = 'lockin-video-gallery';
@@ -38,11 +39,15 @@ export interface Recording {
   thumbnailUri: string | null;  // for photos this points at the cardUri
   sessionDurationSeconds: number;
   createdAt: string;
+  tag?: string;                 // what the session was for (save-session screen)
+  note?: string;
+  music?: StoryMusic;           // Apple Music song that plays with the story
 }
 
 interface VideoGalleryState {
   recordings: Recording[];
   addRecording: (rec: Recording) => void;
+  updateRecording: (id: string, changes: Partial<Omit<Recording, 'id'>>) => void;
   removeRecording: (id: string) => void;
 }
 
@@ -74,6 +79,10 @@ export const useVideoGalleryStore = create<VideoGalleryState>()(
       recordings: [],
       addRecording: (rec) =>
         set((state) => ({ recordings: [rec, ...state.recordings] })),
+      updateRecording: (id, changes) =>
+        set((state) => ({
+          recordings: state.recordings.map((r) => (r.id === id ? { ...r, ...changes } : r)),
+        })),
       removeRecording: (id) =>
         set((state) => ({
           recordings: state.recordings.filter((r) => r.id !== id),

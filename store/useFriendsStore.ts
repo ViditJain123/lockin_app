@@ -9,6 +9,7 @@ import { DEMO_DIR, demoClipsInstalled } from '@/lib/demoTimelapses';
 import {
   deleteStory,
   fetchMyViewCounts,
+  isMissingColumn,
   prefetchStory,
   pruneStoryCache,
   recordView,
@@ -16,6 +17,7 @@ import {
   storyVideoUrl,
   uploadStory,
 } from '@/lib/storiesApi';
+import type { StoryMusic } from '@/lib/appleMusic';
 import { supabase } from '@/lib/supabase';
 
 const STORY_TTL_MS = 24 * 60 * 60 * 1000;
@@ -27,6 +29,9 @@ export interface FriendStory {
   videoUrl: string | null;
   durationSeconds: number;
   createdAt: string;
+  tag?: string | null;
+  note?: string | null;
+  music?: StoryMusic | null;
 }
 
 export interface Friend {
@@ -58,6 +63,9 @@ export interface StorySource {
   // Absolute file URI of the timelapse
   videoUri: string;
   durationSeconds: number;
+  tag?: string;
+  note?: string;
+  music?: StoryMusic;
 }
 
 interface FriendsState {
@@ -109,15 +117,26 @@ export const useFriendsStore = create<FriendsState>()(
           const ids = (links ?? []).map((l) => l.friend_id as string);
 
           if (ids.length > 0) {
-            const [{ data: names }, { data: stories }] = await Promise.all([
-              supabase.from('leaderboard_profiles').select('id, display_name').in('id', ids),
+            const storiesQuery = (cols: string) =>
               supabase
                 .from('stories')
-                .select('id, user_id, video_path, duration_seconds, created_at')
+                .select(cols)
                 .in('user_id', ids)
                 .gt('expires_at', new Date().toISOString())
-                .order('created_at', { ascending: true }),
+                .order('created_at', { ascending: true });
+            const baseCols = 'id, user_id, video_path, duration_seconds, created_at';
+            // Newest columns first; older databases (before migrations 010 / 011) lack them
+            const colSets = [`${baseCols}, tag, note, music`, `${baseCols}, tag, note`, baseCols];
+            const [{ data: names }] = await Promise.all([
+              supabase.from('leaderboard_profiles').select('id, display_name').in('id', ids),
             ]);
+            let stories: any[] | null = null;
+            for (const cols of colSets) {
+              const res = await storiesQuery(cols);
+              if (res.error && isMissingColumn(res.error)) continue;
+              stories = res.data as any[] | null;
+              break;
+            }
             const nameMap = new Map((names ?? []).map((n) => [n.id as string, (n.display_name as string | null) ?? 'Friend']));
             const byUser = new Map<string, FriendStory[]>();
             for (const s of stories ?? []) {
@@ -129,6 +148,9 @@ export const useFriendsStore = create<FriendsState>()(
                 videoUrl,
                 durationSeconds: (s.duration_seconds as number) ?? 0,
                 createdAt: s.created_at as string,
+                tag: (s.tag as string | null) ?? null,
+                note: (s.note as string | null) ?? null,
+                music: s.music?.provider === 'apple_music' && s.music?.id ? (s.music as StoryMusic) : null,
               });
               byUser.set(s.user_id as string, list);
             }
@@ -206,14 +228,20 @@ export const useFriendsStore = create<FriendsState>()(
           if (!userId) throw new Error('Not signed in');
 
           let lastStep = 0;
-          const posted = await uploadStory(userId, source.videoUri, source.durationSeconds, (fraction) => {
-            // Persisted store: only write every 5%
-            const step = Math.floor(fraction * 20);
-            if (step !== lastStep) {
-              lastStep = step;
-              patch({ progress: fraction });
-            }
-          });
+          const posted = await uploadStory(
+            userId,
+            source.videoUri,
+            source.durationSeconds,
+            (fraction) => {
+              // Persisted store: only write every 5%
+              const step = Math.floor(fraction * 20);
+              if (step !== lastStep) {
+                lastStep = step;
+                patch({ progress: fraction });
+              }
+            },
+            { tag: source.tag, note: source.note, music: source.music }
+          );
 
           // Removed while it was uploading: take it back down
           if (!get().myStories.some((x) => x.recordingId === recordingId)) {

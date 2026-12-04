@@ -9,12 +9,15 @@ export interface LocalSession {
   created_at: string; // ISO datetime
   time_started?: string; // ISO datetime (optional for backward compat)
   time_ended?: string;   // ISO datetime (optional for backward compat)
+  tag?: string;          // what the session was for
+  note?: string;
 }
 
 interface SessionStoreState {
   sessions: LocalSession[];
   hasHydrated: boolean;
   addSession: (session: LocalSession) => void;
+  updateSession: (sessionId: string, changes: Partial<Omit<LocalSession, 'session_id'>>) => void;
   setHasHydrated: (v: boolean) => void;
 }
 
@@ -29,6 +32,10 @@ export const useSessionStore = create<SessionStoreState>()(
           console.log('[SessionStore] addSession: total sessions now:', newSessions.length, 'added:', session.session_id);
           return { sessions: newSessions };
         }),
+      updateSession: (sessionId, changes) =>
+        set((state) => ({
+          sessions: state.sessions.map((x) => (x.session_id === sessionId ? { ...x, ...changes } : x)),
+        })),
       setHasHydrated: (v) => set({ hasHydrated: v }),
     }),
     {

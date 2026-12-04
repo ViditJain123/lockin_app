@@ -1,4 +1,5 @@
 import CountdownOverlay from '@/components/CountdownOverlay';
+import CameraControls from '@/components/session/CameraControls';
 import { DraggableTimerPlaceholder } from '@/components/DraggableTimerPlaceholder';
 import GlassIconButton from '@/components/GlassIconButton';
 import { formatHM } from '@/components/dashboard/TodayCard';
@@ -7,12 +8,11 @@ import SessionModeSwitch from '@/components/session/SessionModeSwitch';
 import SessionToast from '@/components/session/SessionToast';
 import ShutterButton from '@/components/session/ShutterButton';
 import { useSessionMilestones } from '@/components/session/useSessionMilestones';
-import ShortTimelapseWarningModal from '@/components/ShortTimelapseWarningModal';
-import TimelapsePreviewSheet from '@/components/TimelapsePreviewSheet';
+import ReviewOverlay from '@/components/post/ReviewOverlay';
 import { T } from '@/constants/Theme';
 import { Fonts } from '@/constants/Fonts';
 import { useAuth } from '@/contexts/AuthContext';
-import { SESSION_DEV_MODE_ENABLED } from '@/lib/config';
+import { RESUME_WINDOW_MS, SESSION_DEV_MODE_ENABLED } from '@/lib/config';
 import { getLocalDateString } from '@/lib/dateUtils';
 import * as Haptics from '@/lib/haptics';
 import { posthog } from '@/lib/posthog';
@@ -25,6 +25,7 @@ import { useAppLockStore } from '@/store/useAppLockStore';
 import { useProfileStatsStore } from '@/store/useProfileStatsStore';
 import { useOrientationDetection } from '@/hooks/useOrientationDetection';
 import { useRecordingStore } from '@/store/useRecordingStore';
+import { usePostSessionStore } from '@/store/usePostSessionStore';
 import { useSessionStore } from '@/store/useSessionStore';
 import {
   flushGallery,
@@ -36,13 +37,14 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as FileSystem from 'expo-file-system/legacy';
 import { useKeepAwake } from 'expo-keep-awake';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useRouter } from 'expo-router';
+import { Stack, useRouter } from 'expo-router';
 import * as VideoThumbnails from 'expo-video-thumbnails';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   AppState,
+  BackHandler,
   Dimensions,
   LayoutChangeEvent,
   Pressable,
@@ -93,6 +95,7 @@ export default function CameraScreen() {
   const [permission, requestPermission] = useCameraPermissions();
   const [facing, setFacing] = useState<'front' | 'back'>('back');
   const cameraRef = useRef<CameraView>(null);
+  const [cameraReadyKey, setCameraReadyKey] = useState(0);
 
   // Layout state
   const [containerLayout, setContainerLayout] = useState({ width: 0, height: 0 });
@@ -117,14 +120,15 @@ export default function CameraScreen() {
   // Device orientation detection (freezes during recording)
   const deviceOrientation = useOrientationDetection();
 
-  // Short warning modal
-  const [showShortWarning, setShowShortWarning] = useState(false);
 
-  // Timelapse preview sheet (shown after a session finishes, before grind-complete)
-  const [previewUri, setPreviewUri] = useState('');
-  const [previewDuration, setPreviewDuration] = useState(0);
-  const [showPreview, setShowPreview] = useState(false);
-  const pendingGrindCompleteParamsRef = useRef<Record<string, string> | null>(null);
+  // Post-stop review: preview with Resume / Finish
+  const [review, setReview] = useState<{
+    videoUri: string;
+    stoppedAt: number;
+    lockedInSeconds: number;
+    canResume: boolean;
+  } | null>(null);
+  const [reviewBusy, setReviewBusy] = useState<'resume' | 'finish' | null>(null);
 
   // Timer
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -239,11 +243,9 @@ export default function CameraScreen() {
     playFocusSound(usePrefsStore.getState().focusSound);
 
     try {
-      const isLandscape = deviceOrientation !== 'portrait';
-      const videoWidth = isLandscape ? 1920 : 1080;
-      const videoHeight = isLandscape ? 1080 : 1920;
+      // Always 9:16 portrait (1080×1920), the story format on Instagram / TikTok
       const pendingDir = await Timelapse.startRecording(
-        videoWidth, videoHeight, deviceOrientation,
+        1080, 1920, 'portrait',
         timerPosition.x, timerPosition.y, timerFilter, timerScale
       );
       // Persist a descriptor of this in-flight session. If the app crashes
@@ -272,131 +274,74 @@ export default function CameraScreen() {
         error: (e as Error)?.message ?? String(e),
       });
     }
-  }, [runCaptureLoop, setIsSessionActive, deviceOrientation, timerPosition, timerFilter, timerScale]);
+  }, [runCaptureLoop, setIsSessionActive, timerPosition, timerFilter, timerScale]);
 
-  // Stop session
-  const stopSession = useCallback(async (skipPreview: boolean = false) => {
-    const sessionEndTime = new Date();
-    const sessionStartTime = sessionStartTimeRef.current || sessionEndTime;
-    const lockedInSeconds = elapsedSecondsRef.current;
+  /** Local-first session bookkeeping: store, stats, screen-time credit, analytics. */
+  const recordSession = useCallback(
+    (lockedInSeconds: number, sessionStartTime: Date, sessionEndTime: Date): string => {
+      const sessionId = uuidv4();
+      const dateStr = getLocalDateString(sessionStartTime);
 
-    isSessionActiveRef.current = false;
-    setIsSessionActive(false);
-    setIsFinishing(true);
-
-    stopFocusSound();
-    playSound('unlock');
-    Haptics.unlockPattern();
-
-    // Stop adaptive capture loop
-    if (captureTimeoutRef.current) {
-      clearTimeout(captureTimeoutRef.current);
-      captureTimeoutRef.current = null;
-    }
-
-    // Generate session ID
-    const sessionId = uuidv4();
-    const dateStr = getLocalDateString(sessionStartTime);
-
-    // Store session locally first (local-first)
-    useSessionStore.getState().addSession({
-      session_id: sessionId,
-      date: dateStr,
-      total_locked_in_seconds: lockedInSeconds,
-      created_at: sessionEndTime.toISOString(),
-      time_started: sessionStartTime.toISOString(),
-      time_ended: sessionEndTime.toISOString(),
-    });
-
-    posthog.capture('session_completed', {
-      locked_in_seconds: lockedInSeconds,
-      duration_seconds: Math.round((sessionEndTime.getTime() - sessionStartTime.getTime()) / 1000),
-    });
-
-    // Credit earned screen time (4:1 ratio)
-    useAppLockStore.getState().creditEarnedTime(lockedInSeconds);
-
-    // Recompute profile stats
-    useProfileStatsStore.getState().recomputeFromSessions(user?.id);
-
-    // Send to Tinybird (fire-and-forget)
-    sendSessionEvent({
-      session_id: sessionId,
-      user_id: user?.id ?? 'anonymous',
-      date: dateStr,
-      time_started: sessionStartTime.toISOString(),
-      time_ended: sessionEndTime.toISOString(),
-      total_locked_in_seconds: lockedInSeconds,
-      timestamp: sessionEndTime.toISOString(),
-    }).catch((err) => {
-      console.warn('[StopSession] Tinybird send FAILED:', err);
-    });
-
-    // Process timelapse video. Each step is breadcrumbed to PostHog so we can
-    // correlate any future crash to exactly which phase failed. The native
-    // module now writes the .mp4 straight into Documents/timelapses/, so we
-    // no longer need a JS-side moveAsync.
-    let videoPath: string | null = null;
-    try {
-      videoPath = await Timelapse.stopRecording(lockedInSeconds, '');
-      posthog.capture('timelapse_save_step', { step: 'encode', sessionId, success: true });
-    } catch (e: any) {
-      const code = e?.code ?? 'UNKNOWN';
-      posthog.capture('timelapse_save_step', {
-        step: 'encode',
-        sessionId,
-        success: false,
-        error: code,
+      useSessionStore.getState().addSession({
+        session_id: sessionId,
+        date: dateStr,
+        total_locked_in_seconds: lockedInSeconds,
+        created_at: sessionEndTime.toISOString(),
+        time_started: sessionStartTime.toISOString(),
+        time_ended: sessionEndTime.toISOString(),
       });
-      setIsFinishing(false);
-      if (code !== 'ERR_EMPTY') {
-        console.warn('Failed to stop timelapse recording:', e);
-        Alert.alert(
-          'Video encoding failed',
-          "We couldn't finalize your timelapse this time, but your session was saved. Please try again."
-        );
-      }
-      try { await AsyncStorage.removeItem(PENDING_RECORDING_KEY); } catch {}
-      return;
-    }
 
-    if (!videoPath) {
-      setIsFinishing(false);
-      try { await AsyncStorage.removeItem(PENDING_RECORDING_KEY); } catch {}
-      return;
-    }
+      posthog.capture('session_completed', {
+        locked_in_seconds: lockedInSeconds,
+        duration_seconds: Math.round((sessionEndTime.getTime() - sessionStartTime.getTime()) / 1000),
+      });
 
-    // Integrity check: the native module guarantees the file is in Documents
-    // and playable on success, but we still verify size>0 as a last line of
-    // defense before we advertise the video to the rest of the app.
+      // Credit earned screen time (4:1 ratio)
+      useAppLockStore.getState().creditEarnedTime(lockedInSeconds);
+      useProfileStatsStore.getState().recomputeFromSessions(user?.id);
+
+      sendSessionEvent({
+        session_id: sessionId,
+        user_id: user?.id ?? 'anonymous',
+        date: dateStr,
+        time_started: sessionStartTime.toISOString(),
+        time_ended: sessionEndTime.toISOString(),
+        total_locked_in_seconds: lockedInSeconds,
+        timestamp: sessionEndTime.toISOString(),
+      }).catch((err) => {
+        console.warn('[StopSession] Tinybird send FAILED:', err);
+      });
+      return sessionId;
+    },
+    [user]
+  );
+
+  /**
+   * Verifies the finished .mp4, makes a thumbnail and adds it to the gallery.
+   * Each step is breadcrumbed to PostHog. Resolves with the video URI, or null
+   * if the file is unusable.
+   */
+  const saveVideo = useCallback(async (sessionId: string, videoPath: string, lockedInSeconds: number): Promise<string | null> => {
     let fileInfo: FileSystem.FileInfo | null = null;
     try {
       fileInfo = await FileSystem.getInfoAsync(videoPath, { size: true } as any);
     } catch {}
     if (!fileInfo?.exists || !(((fileInfo as any).size ?? 0) > 0)) {
-      posthog.capture('timelapse_save_step', {
-        step: 'integrity',
-        sessionId,
-        success: false,
-        path: videoPath,
-      });
-      setIsFinishing(false);
+      posthog.capture('timelapse_save_step', { step: 'integrity', sessionId, success: false, path: videoPath });
       try { await AsyncStorage.removeItem(PENDING_RECORDING_KEY); } catch {}
       Alert.alert(
         'Video file missing',
         "We couldn't find your timelapse file after encoding. We'll try to recover it next time you open the app."
       );
-      return;
+      return null;
     }
 
     const filename = videoPath.split('/').pop()!;
-    const permanentUri = videoPath; // native module writes directly to Documents/timelapses/
 
-    // Thumbnail generation. Non-fatal — gallery entry still gets created
-    // without a thumbnail, and regenerateMissingThumbnails retries on launch.
+    // Non-fatal: regenerateMissingThumbnails retries on launch
     let thumbnailRelPath: string | null = null;
     try {
-      const thumb = await VideoThumbnails.getThumbnailAsync(permanentUri, { time: 0 });
+      const thumb = await VideoThumbnails.getThumbnailAsync(videoPath, { time: 0 });
       const thumbsDir = FileSystem.documentDirectory + 'thumbnails/';
       await FileSystem.makeDirectoryAsync(thumbsDir, { intermediates: true });
       const thumbFilename = sessionId + '.jpg';
@@ -404,15 +349,9 @@ export default function CameraScreen() {
       thumbnailRelPath = 'thumbnails/' + thumbFilename;
       posthog.capture('timelapse_save_step', { step: 'thumbnail', sessionId, success: true });
     } catch (err: any) {
-      posthog.capture('timelapse_save_step', {
-        step: 'thumbnail',
-        sessionId,
-        success: false,
-        error: err?.message ?? String(err),
-      });
+      posthog.capture('timelapse_save_step', { step: 'thumbnail', sessionId, success: false, error: err?.message ?? String(err) });
     }
 
-    // Persist recording metadata to the in-memory store...
     try {
       useVideoGalleryStore.getState().addRecording({
         id: sessionId,
@@ -424,54 +363,146 @@ export default function CameraScreen() {
       });
       posthog.capture('timelapse_save_step', { step: 'addRecording', sessionId, success: true });
     } catch (err: any) {
-      posthog.capture('timelapse_save_step', {
-        step: 'addRecording',
-        sessionId,
-        success: false,
-        error: err?.message ?? String(err),
-      });
+      posthog.capture('timelapse_save_step', { step: 'addRecording', sessionId, success: false, error: err?.message ?? String(err) });
     }
 
-    // ...and explicitly flush the persisted state to AsyncStorage before
-    // navigating away. Zustand persist writes async on state changes and
-    // doesn't expose a promise to await, so a crash in the ms after
-    // addRecording could lose the metadata. The orphan scanner is the belt;
-    // flushGallery is the suspenders.
+    // Zustand persist writes async; flush before navigating away so a crash
+    // right after can't lose the metadata.
     try {
       await flushGallery();
       posthog.capture('timelapse_save_step', { step: 'flush', sessionId, success: true });
     } catch (err: any) {
-      posthog.capture('timelapse_save_step', {
-        step: 'flush',
-        sessionId,
-        success: false,
-        error: err?.message ?? String(err),
-      });
+      posthog.capture('timelapse_save_step', { step: 'flush', sessionId, success: false, error: err?.message ?? String(err) });
     }
 
-    // The session is fully persisted on disk — clear the pending descriptor
-    // so startup recovery doesn't try to re-finalize it.
+    // Fully persisted: startup recovery must not re-finalize it
     try { await AsyncStorage.removeItem(PENDING_RECORDING_KEY); } catch {}
+    return videoPath;
+  }, []);
 
-    setIsFinishing(false);
-
-    const grindCompleteParams: Record<string, string> = {
-      videoUri: permanentUri,
-      grindDurationSeconds: String(lockedInSeconds),
-      lockedInSeconds: String(lockedInSeconds),
-    };
-
-    if (skipPreview) {
-      router.push({ pathname: '/grind-complete', params: grindCompleteParams } as any);
-    } else {
-      // Show the same preview sheet used on the profile page, then navigate to
-      // grind-complete once the user dismisses it.
-      pendingGrindCompleteParamsRef.current = grindCompleteParams;
-      setPreviewUri(permanentUri);
-      setPreviewDuration(lockedInSeconds);
-      setShowPreview(true);
+  /** Encodes the session into its final .mp4 in one go (builds without pause support). */
+  const encodeFinal = useCallback(async (lockedInSeconds: number): Promise<string | null> => {
+    try {
+      const path = await Timelapse.stopRecording(lockedInSeconds, '');
+      posthog.capture('timelapse_save_step', { step: 'encode', success: true });
+      return path || null;
+    } catch (e: any) {
+      const code = e?.code ?? 'UNKNOWN';
+      posthog.capture('timelapse_save_step', { step: 'encode', success: false, error: code });
+      if (code !== 'ERR_EMPTY') {
+        console.warn('Failed to stop timelapse recording:', e);
+        Alert.alert(
+          'Video encoding failed',
+          "We couldn't finalize your timelapse this time, but your session was saved. Please try again."
+        );
+      }
+      try { await AsyncStorage.removeItem(PENDING_RECORDING_KEY); } catch {}
+      return null;
     }
-  }, [user, setIsSessionActive, setIsFinishing, router]);
+  }, []);
+
+  /** Session ended with no usable video: still count the time, then go home. */
+  const finishWithoutVideo = useCallback(
+    (lockedInSeconds: number, stoppedAt: Date) => {
+      recordSession(lockedInSeconds, sessionStartTimeRef.current ?? stoppedAt, stoppedAt);
+      setIsFinishing(false);
+      router.back();
+    },
+    [recordSession, setIsFinishing, router]
+  );
+
+  // Stop: pause the timelapse and show the review (resume or finish)
+  const stopSession = useCallback(async () => {
+    const stoppedAt = new Date();
+    const lockedInSeconds = elapsedSecondsRef.current;
+
+    isSessionActiveRef.current = false;
+    setIsSessionActive(false);
+    setIsFinishing(true);
+
+    stopFocusSound();
+    playSound('unlock');
+    Haptics.unlockPattern();
+
+    if (captureTimeoutRef.current) {
+      clearTimeout(captureTimeoutRef.current);
+      captureTimeoutRef.current = null;
+    }
+
+    if (Timelapse.supportsResume()) {
+      try {
+        const preview = await Timelapse.pauseRecording(lockedInSeconds, '');
+        posthog.capture('timelapse_save_step', { step: 'pause', success: true });
+        setReview({ videoUri: preview, stoppedAt: stoppedAt.getTime(), lockedInSeconds, canResume: true });
+        setIsFinishing(false);
+        return;
+      } catch (e: any) {
+        posthog.capture('timelapse_save_step', { step: 'pause', success: false, error: e?.code ?? String(e) });
+        // Re-open the native session so the one-shot encoder below can run
+        await Timelapse.resumeRecording().catch(() => {});
+      }
+    }
+
+    const path = await encodeFinal(lockedInSeconds);
+    if (!path) return finishWithoutVideo(lockedInSeconds, stoppedAt);
+    setReview({ videoUri: path, stoppedAt: stoppedAt.getTime(), lockedInSeconds, canResume: false });
+    setIsFinishing(false);
+  }, [setIsSessionActive, setIsFinishing, encodeFinal, finishWithoutVideo]);
+
+  // Review → Resume: continue the same timelapse
+  const resumeFromReview = useCallback(async () => {
+    if (!review || !review.canResume || reviewBusy) return;
+    if (Date.now() - review.stoppedAt > RESUME_WINDOW_MS) return;
+    setReviewBusy('resume');
+    try {
+      await Timelapse.resumeRecording();
+    } catch (e) {
+      console.warn('Resume failed:', e);
+      Alert.alert("Couldn't resume", 'Finish this session and start a new one.');
+      setReviewBusy(null);
+      return;
+    }
+    posthog.capture('session_resumed', { paused_seconds: Math.round((Date.now() - review.stoppedAt) / 1000) });
+    setReview(null);
+    setReviewBusy(null);
+    isSessionActiveRef.current = true;
+    setIsSessionActive(true);
+    playFocusSound(usePrefsStore.getState().focusSound);
+    Haptics.sessionStart();
+    runCaptureLoop();
+  }, [review, reviewBusy, setIsSessionActive, runCaptureLoop]);
+
+  // Review → Finish: save the session, then edit → save → share
+  const finishFromReview = useCallback(async () => {
+    if (!review || reviewBusy) return;
+    setReviewBusy('finish');
+    const stoppedAt = new Date(review.stoppedAt);
+    const { lockedInSeconds } = review;
+
+    let videoPath: string | null = review.videoUri;
+    if (review.canResume) {
+      try {
+        videoPath = await Timelapse.commitRecording();
+        posthog.capture('timelapse_save_step', { step: 'encode', success: true });
+      } catch (e: any) {
+        posthog.capture('timelapse_save_step', { step: 'commit', success: false, error: e?.code ?? String(e) });
+        await Timelapse.resumeRecording().catch(() => {});
+        videoPath = await encodeFinal(lockedInSeconds);
+      }
+    }
+
+    const sessionId = recordSession(lockedInSeconds, sessionStartTimeRef.current ?? stoppedAt, stoppedAt);
+    const uri = videoPath ? await saveVideo(sessionId, videoPath, lockedInSeconds) : null;
+    setReview(null);
+    setReviewBusy(null);
+
+    if (!uri) {
+      router.back();
+      return;
+    }
+    usePostSessionStore.getState().start({ recordingId: sessionId, originalUri: uri, lockedInSeconds });
+    router.replace('/session-edit' as any);
+  }, [review, reviewBusy, encodeFinal, recordSession, saveVideo, router]);
 
   // Dev simulate session
   const simulateSession = useCallback(() => {
@@ -511,34 +542,24 @@ export default function CameraScreen() {
     } as any);
   }, [user, router]);
 
-  // Close preview sheet and continue to the grind-complete screen
-  const handlePreviewClose = useCallback(() => {
-    const params = pendingGrindCompleteParamsRef.current;
-    pendingGrindCompleteParamsRef.current = null;
-    setShowPreview(false);
-    if (params) {
-      router.push({ pathname: '/grind-complete', params } as any);
-    }
-  }, [router]);
-
   // Tap the shutter: 3-2-1 countdown, then recording starts
   const handleStartPress = useCallback(() => {
     if (isPreparing || isFinishing || isCountingDown || isSessionActive) return;
     setIsCountingDown(true);
   }, [isSessionActive, isPreparing, isFinishing, isCountingDown, setIsCountingDown]);
 
-  // Hold the shutter to the end of the ring: stop and save
+  // Hold the shutter to the end of the ring: stop and review
   const handleStopHold = useCallback(async () => {
     if (!isSessionActive || isFinishing) return;
-    if (elapsedSecondsRef.current < 60) {
-      // Stop recording first so video is saved, then show warning.
-      // Skip the preview sheet — the warning already communicates the issue.
-      await stopSession(true);
-      setShowShortWarning(true);
-      return;
-    }
-    await stopSession(false);
+    await stopSession();
   }, [isSessionActive, isFinishing, stopSession]);
+
+  // Never lose a paused session to a back gesture / hardware back
+  useEffect(() => {
+    if (!review) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => true);
+    return () => sub.remove();
+  }, [review]);
 
   const { toast, setToast, goalProgress, todayMinutes, goalMinutes } = useSessionMilestones(
     elapsedSeconds,
@@ -567,17 +588,20 @@ export default function CameraScreen() {
     const { width, height } = event.nativeEvent.layout;
     setContainerLayout({ width, height });
 
-    // Preview always fills full screen width. Vertical space is whatever's left
-    // between the exit-button reservation up top and the bottom controls strip.
+    // The preview is exactly 9:16 (what gets recorded), as large as fits
+    // between the top inset and the bottom controls strip.
     const reservedTop = insets.top + 8;
     const reservedBottom = insets.bottom + 168;
     const availableHeight = height - reservedTop - reservedBottom;
+    const availableWidth = width - 16;
+    const cardW = Math.floor(Math.min(availableWidth, (availableHeight * 9) / 16));
+    const cardH = Math.floor((cardW * 16) / 9);
 
     setPreviewLayout({
-      width: width - 16,
-      height: availableHeight,
-      top: reservedTop,
-      left: 8,
+      width: cardW,
+      height: cardH,
+      top: reservedTop + Math.max(0, (availableHeight - cardH) / 2),
+      left: (width - cardW) / 2,
     });
   }, [insets.top, insets.bottom]);
 
@@ -632,6 +656,7 @@ export default function CameraScreen() {
   return (
     <View style={styles.container} onLayout={handleContainerLayout}>
       <StatusBar barStyle="light-content" backgroundColor="#0E0E0E" />
+      <Stack.Screen options={{ gestureEnabled: !review && !recording && !isCountingDown }} />
 
       {/* Camera preview — rounded card */}
       <View style={[styles.previewContainer, {
@@ -644,6 +669,7 @@ export default function CameraScreen() {
           ref={cameraRef}
           style={StyleSheet.absoluteFillObject}
           facing={facing}
+          onCameraReady={() => setCameraReadyKey((k) => k + 1)}
         />
 
         {/* Soft top/bottom scrims keep the chrome legible on bright scenes */}
@@ -668,6 +694,16 @@ export default function CameraScreen() {
 
         {/* Recording frame glow */}
         {recording && <View pointerEvents="none" style={styles.recFrame} />}
+
+        {/* Tap to focus, exposure sun, 0.5× / 1× / 2× / 5× */}
+        {!isCountingDown && !review && (
+          <CameraControls
+            facing={facing}
+            width={previewLayout.width}
+            height={previewLayout.height}
+            readyKey={cameraReadyKey}
+          />
+        )}
       </View>
 
       {/* Draggable watermark / timer stamp burned into the video */}
@@ -680,7 +716,7 @@ export default function CameraScreen() {
           position={timerPosition}
           onPositionChange={setTimerPosition}
           enabled={!isSessionActive && !isPreparing && !isFinishing && !isCountingDown}
-          orientation={deviceOrientation}
+          orientation="portrait"
           filterType={timerFilter}
           onFilterToggle={handleFilterToggle}
           timerScale={timerScale}
@@ -691,7 +727,7 @@ export default function CameraScreen() {
       )}
 
       {/* Top chrome over the preview */}
-      <View style={[styles.topBar, { top: previewLayout.top + 14 }]}>
+      <View style={[styles.topBar, { top: previewLayout.top + 14, left: previewLayout.left + 14, right: previewLayout.left + 14 }]}>
         <View style={styles.topSide}>
           {canExit && (
             <GlassIconButton icon="close" size={40} iconSize={20} onPress={() => router.back()} />
@@ -714,21 +750,14 @@ export default function CameraScreen() {
         </View>
       </View>
 
-      {/* Background sound */}
+      {/* Background sound: right-hand column, under the flip-camera button */}
       {!isCountingDown && previewLayout.height > 0 && (
-        <View style={[styles.soundRow, { top: previewLayout.top + 66 }]} pointerEvents="box-none">
-          <FocusSoundPicker sessionActive={isSessionActive} />
+        <View style={[styles.soundSide, { top: previewLayout.top + 64, right: previewLayout.left + 14 }]} pointerEvents="box-none">
+          <FocusSoundPicker sessionActive={isSessionActive} compact />
         </View>
       )}
 
       <SessionToast message={toast} top={previewLayout.top + 70} />
-
-      {/* Framing tip before the first tap */}
-      {!recording && !isCountingDown && previewLayout.height > 0 && (
-        <View pointerEvents="none" style={[styles.tip, { top: previewLayout.top + previewLayout.height - 44 }]}>
-          <Text style={styles.tipText}>Prop your phone up · frame your desk · drag the stamp</Text>
-        </View>
-      )}
 
       {/* Countdown overlay */}
       <CountdownOverlay isVisible={isCountingDown} onComplete={handleCountdownComplete} />
@@ -780,14 +809,19 @@ export default function CameraScreen() {
         </Pressable>
       )}
 
-      <ShortTimelapseWarningModal visible={showShortWarning} onClose={() => setShowShortWarning(false)} />
+      {review && (
+        <ReviewOverlay
+          videoUri={review.videoUri}
+          lockedInSeconds={review.lockedInSeconds}
+          stoppedAt={review.stoppedAt}
+          canResume={review.canResume}
+          busy={reviewBusy}
+          onResume={resumeFromReview}
+          onFinish={finishFromReview}
+        />
+      )}
 
-      <TimelapsePreviewSheet
-        visible={showPreview}
-        videoUri={previewUri}
-        sessionDurationSeconds={previewDuration}
-        onClose={handlePreviewClose}
-      />
+
     </View>
   );
 }
@@ -855,6 +889,10 @@ const styles = StyleSheet.create({
   topSide: {
     width: 40,
     height: 40,
+  },
+  soundSide: {
+    position: 'absolute',
+    zIndex: 10,
   },
   soundRow: {
     position: 'absolute',

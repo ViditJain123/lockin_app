@@ -168,8 +168,6 @@ class TimelapseModule(
                 return@execute
             }
 
-            val isIntroCandidate = frames.size < IntroOverlay.INTRO_FRAME_COUNT
-
             val raw: ByteArray = try {
                 Base64.decode(base64ImageData, Base64.DEFAULT)
             } catch (t: Throwable) {
@@ -178,21 +176,15 @@ class TimelapseModule(
             }
 
             val jpegBytes: ByteArray = try {
-                if (isIntroCandidate) {
-                    // Intro frames stored raw — encoder re-renders them with the
-                    // intro overlay at finalize time.
-                    raw
-                } else {
-                    val source = BitmapFactory.decodeByteArray(raw, 0, raw.size)
-                        ?: throw IllegalStateException("Failed to decode bitmap")
-                    val overlaid = frameOverlay?.applyOverlay(source, elapsedSeconds.toInt()) ?: source
-                    val bytes = bitmapToJpeg(overlaid, jpegQuality)
-                    // overlaid may be the same object as source (stub overlay) or a
-                    // new allocation (real overlay). Recycle exactly the live ones.
-                    if (overlaid !== source) source.recycle()
-                    overlaid.recycle()
-                    bytes
-                }
+                val source = BitmapFactory.decodeByteArray(raw, 0, raw.size)
+                    ?: throw IllegalStateException("Failed to decode bitmap")
+                val overlaid = frameOverlay?.applyOverlay(source, elapsedSeconds.toInt()) ?: source
+                val bytes = bitmapToJpeg(overlaid, jpegQuality)
+                // overlaid may be the same object as source (stub overlay) or a
+                // new allocation (real overlay). Recycle exactly the live ones.
+                if (overlaid !== source) source.recycle()
+                overlaid.recycle()
+                bytes
             } catch (t: Throwable) {
                 promise.reject("ERR_ENCODE", "Failed to encode frame: ${t.message}", t)
                 return@execute
@@ -309,7 +301,8 @@ class TimelapseModule(
      * Mirrors Swift TimelapseModule.decimateDiskBuffer (lines 272–324).
      */
     private fun decimateDiskBuffer() {
-        val preservePrefix = IntroOverlay.INTRO_FRAME_COUNT
+        // No intro card any more, so no raw prefix to protect
+        val preservePrefix = 0
         if (frames.size <= preservePrefix + 2) return
 
         val suffix = frames.subList(preservePrefix, frames.size).toList()
@@ -494,15 +487,6 @@ class TimelapseModule(
         val outFile = File(timelapsesDir(), "timelapse_${System.currentTimeMillis() / 1000}.mp4")
         if (outFile.exists()) outFile.delete()
 
-        val intro = IntroOverlay(
-            sessionDurationSeconds = sessionDurationSeconds,
-            sessionStartDate = sessionStartDate,
-            videoWidth = width,
-            videoHeight = height,
-            taskName = taskName.ifEmpty { null },
-        )
-        val introCount = minOf(IntroOverlay.INTRO_FRAME_COUNT, frameFiles.size)
-
         val encoder = VideoEncoder(width = width, height = height, outputFile = outFile)
         try {
             encoder.start()
@@ -513,11 +497,10 @@ class TimelapseModule(
             val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
 
             var appended = 0
-            for ((i, file) in frameFiles.withIndex()) {
+            for (file in frameFiles) {
                 val source = BitmapFactory.decodeFile(file.absolutePath) ?: continue
                 try {
                     drawAspectFill(canvas, source, width, height, paint)
-                    if (i < introCount) intro.draw(canvas, i)
 
                     // Match Swift's 30fps timebase: frame i lands at i/30 seconds.
                     val ptsUs = (appended.toLong() * 1_000_000L) / 30L

@@ -1,22 +1,28 @@
 import { Ionicons } from '@expo/vector-icons';
-import { ResizeMode, Video } from 'expo-av';
+import { Audio, ResizeMode, Video } from 'expo-av';
+import * as Linking from 'expo-linking';
 import { LinearGradient } from 'expo-linear-gradient';
 import { StatusBar } from 'expo-status-bar';
-import React, { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ActivityIndicator, Image, Modal, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import Animated, { cancelAnimation, Easing, runOnJS, type SharedValue, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import Mascot from '@/components/Mascot';
 import { Fonts } from '@/constants/Fonts';
 import { T } from '@/constants/Theme';
+import { appleMusicLink, type StoryMusic } from '@/lib/appleMusic';
 import { optionSelect } from '@/lib/haptics';
+import { loadMusic, type MusicHandle } from '@/lib/musicPlayback';
 import { cachedStoryUri, fetchViewers, prefetchStory, type StoryViewer as Viewer } from '@/lib/storiesApi';
 import { timeAgo } from '@/store/useFriendsStore';
 
 import InitialsAvatar from './InitialsAvatar';
 
 const STORY_MS = 6000;
+// A story runs as long as its video, within these bounds
+const MIN_STORY_MS = 5000;
+const MAX_STORY_MS = 30000;
 
 export interface StoryItem {
   key: string;
@@ -29,6 +35,11 @@ export interface StoryItem {
   // Your own stories only: server id (once uploaded) and how many friends watched
   storyId?: string;
   viewCount?: number;
+  // Set on the save-session screen
+  tag?: string | null;
+  note?: string | null;
+  // Apple Music song streamed alongside the video
+  music?: StoryMusic | null;
 }
 
 const isRemote = (uri: string | null) => !!uri && /^https?:/.test(uri);
@@ -62,13 +73,19 @@ interface Props {
 /** Full-screen timelapse stories: tap right/left to skip, auto-advances. */
 export default function StoryViewer({ stories, startIndex, visible, onClose, onSeen, onDeleteMine }: Props) {
   const insets = useSafeAreaInsets();
-  const { width } = useWindowDimensions();
+  const { width, height } = useWindowDimensions();
+  // 9:16 story card like Instagram / TikTok: full width, under the status bar,
+  // shrunk to fit on short screens so nothing is cropped
+  const frameH = Math.min((width * 16) / 9, height - insets.top - Math.max(insets.bottom, 12) - 8);
+  const frameW = (frameH * 9) / 16;
   const [index, setIndex] = useState(startIndex);
   const progress = useSharedValue(0);
   const story = stories[index];
   // What the player is given: the downloaded copy when there is one, else the stream
   const [source, setSource] = useState<{ key: string; uri: string } | null>(null);
   const [ready, setReady] = useState(false);
+  const [storyMs, setStoryMs] = useState(STORY_MS);
+  const musicRef = useRef<MusicHandle | null>(null);
   const [viewers, setViewers] = useState<Viewer[] | 'loading' | null>(null);
 
   useEffect(() => {
@@ -88,6 +105,7 @@ export default function StoryViewer({ stories, startIndex, visible, onClose, onS
   // Pick the source for this story and warm up the next one
   useEffect(() => {
     setReady(false);
+    setStoryMs(STORY_MS);
     setViewers(null);
     if (!visible || !story?.videoUri) return;
     const { key, videoUri } = story;
@@ -114,12 +132,38 @@ export default function StoryViewer({ stories, startIndex, visible, onClose, onS
     if (!playing) return;
     onSeen(story.key);
     progress.value = 0;
-    progress.value = withTiming(1, { duration: STORY_MS, easing: Easing.linear }, (done) => {
+    progress.value = withTiming(1, { duration: storyMs, easing: Easing.linear }, (done) => {
       if (done) runOnJS(next)();
     });
     return () => cancelAnimation(progress);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [index, playing, story?.key]);
+  }, [index, playing, story?.key, storyMs]);
+
+  // Sound on (stories can carry music), even with the ring/silent switch off
+  useEffect(() => {
+    if (visible) Audio.setAudioModeAsync({ playsInSilentModeIOS: true, allowsRecordingIOS: false }).catch(() => {});
+  }, [visible]);
+
+  // Apple Music: stream the song while this story is on screen
+  const music = story?.music ?? null;
+  useEffect(() => {
+    if (!playing || !music) return;
+    let cancelled = false;
+    loadMusic({ provider: 'apple_music', appleMusicId: music.id, previewUrl: music.previewUrl, startMs: music.startMs })
+      .then(async (h) => {
+        if (cancelled) return void h.unload();
+        musicRef.current = h;
+        await h.restart();
+      })
+      .catch((e) => console.warn('[Story] music failed:', e?.message ?? e));
+    return () => {
+      cancelled = true;
+      const h = musicRef.current;
+      musicRef.current = null;
+      h?.unload();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playing, story?.key, music?.id]);
 
   const showViewers = () => {
     if (!story?.storyId) return;
@@ -142,6 +186,7 @@ export default function StoryViewer({ stories, startIndex, visible, onClose, onS
     <Modal visible={visible} animationType="fade" presentationStyle="overFullScreen" transparent onRequestClose={onClose}>
       <StatusBar style="light" />
       <View style={styles.root}>
+        <View style={[styles.frame, { top: insets.top, left: (width - frameW) / 2, width: frameW, height: frameH }]}>
         {story.videoUri ? (
           source?.key === story.key ? (
             <Video
@@ -151,7 +196,13 @@ export default function StoryViewer({ stories, startIndex, visible, onClose, onS
               resizeMode={ResizeMode.COVER}
               shouldPlay
               isLooping
-              isMuted
+              // Apple Music plays separately; library music is in the file
+              isMuted={!!story.music}
+              onLoad={(st) => {
+                if (st.isLoaded && st.durationMillis) {
+                  setStoryMs(Math.min(MAX_STORY_MS, Math.max(MIN_STORY_MS, st.durationMillis)));
+                }
+              }}
               onReadyForDisplay={() => setReady(true)}
               onError={() => {
                 // A cached copy that won't play: fall back to the stream once, then skip
@@ -171,6 +222,7 @@ export default function StoryViewer({ stories, startIndex, visible, onClose, onS
 
         <LinearGradient colors={['rgba(0,0,0,0.55)', 'transparent']} style={styles.topShade} pointerEvents="none" />
         <LinearGradient colors={['transparent', 'rgba(0,0,0,0.6)']} style={styles.bottomShade} pointerEvents="none" />
+        </View>
 
         {story.videoUri && !ready ? <ActivityIndicator style={StyleSheet.absoluteFill} color={T.white} /> : null}
 
@@ -196,11 +248,43 @@ export default function StoryViewer({ stories, startIndex, visible, onClose, onS
         </View>
 
         <View style={[styles.footer, { paddingBottom: insets.bottom + 18 }]} pointerEvents="box-none">
-          <View style={styles.caption}>
-            <Ionicons name="time" size={14} color={T.yellow} />
-            <Text style={styles.captionText}>
-              {story.isMine ? 'You' : story.name.split(' ')[0]} locked in for {fmtDuration(story.durationSeconds)}
+          <View style={styles.footerText} pointerEvents="box-none">
+          {music && (
+            <Pressable
+              onPress={() => Linking.openURL(appleMusicLink(music)).catch(() => {})}
+              style={styles.musicPill}
+              accessibilityRole="link"
+              accessibilityLabel={`${music.title} by ${music.artist}. Open in Apple Music`}
+            >
+              {music.artworkUrl ? <Image source={{ uri: music.artworkUrl }} style={styles.musicArt} /> : null}
+              <View style={{ flexShrink: 1 }}>
+                <Text style={styles.musicTitle} numberOfLines={1}>{music.title}</Text>
+                <Text style={styles.musicArtist} numberOfLines={1}>{music.artist}</Text>
+              </View>
+              <View style={styles.amBadge}>
+                <Ionicons name="logo-apple" size={11} color={T.white} />
+                <Text style={styles.amText}>Music</Text>
+              </View>
+            </Pressable>
+          )}
+          {!!story.note && (
+            <Text style={styles.noteText} numberOfLines={3}>
+              {story.note}
             </Text>
+          )}
+          <View style={styles.captionRow}>
+            <View style={styles.caption}>
+              <Ionicons name="time" size={14} color={T.yellow} />
+              <Text style={styles.captionText}>
+                {story.isMine ? 'You' : story.name.split(' ')[0]} locked in for {fmtDuration(story.durationSeconds)}
+              </Text>
+            </View>
+            {!!story.tag && (
+              <View style={styles.tagPill}>
+                <Text style={styles.tagText}>#{story.tag}</Text>
+              </View>
+            )}
+          </View>
           </View>
           <View style={styles.actions}>
             {story.isMine && story.storyId ? (
@@ -257,6 +341,12 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: '#000',
+  },
+  frame: {
+    position: 'absolute',
+    borderRadius: 14,
+    overflow: 'hidden',
+    backgroundColor: '#111',
   },
   demo: {
     alignItems: 'center',
@@ -340,8 +430,80 @@ const styles = StyleSheet.create({
     right: 16,
     bottom: 0,
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'flex-end',
     justifyContent: 'space-between',
+    gap: 10,
+  },
+  footerText: {
+    flex: 1,
+    alignItems: 'flex-start',
+  },
+  musicPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    maxWidth: '100%',
+    paddingLeft: 6,
+    paddingRight: 8,
+    paddingVertical: 6,
+    borderRadius: 12,
+    backgroundColor: 'rgba(14,14,14,0.6)',
+    marginBottom: 10,
+  },
+  musicArt: {
+    width: 30,
+    height: 30,
+    borderRadius: 6,
+  },
+  musicTitle: {
+    fontFamily: Fonts.interSemiBold,
+    fontSize: 13,
+    color: T.white,
+  },
+  musicArtist: {
+    fontFamily: Fonts.interRegular,
+    fontSize: 12,
+    color: 'rgba(255,255,255,0.7)',
+  },
+  amBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 1,
+    paddingHorizontal: 5,
+    paddingVertical: 2,
+    borderRadius: 5,
+    backgroundColor: '#FA2D48',
+  },
+  amText: {
+    fontFamily: Fonts.interBold,
+    fontSize: 10,
+    color: T.white,
+  },
+  captionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  noteText: {
+    fontFamily: Fonts.semiBold,
+    fontSize: 15,
+    lineHeight: 21,
+    color: T.white,
+    marginBottom: 10,
+    textShadowColor: 'rgba(0,0,0,0.6)',
+    textShadowRadius: 6,
+  },
+  tagPill: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 999,
+    backgroundColor: T.orange,
+  },
+  tagText: {
+    fontFamily: Fonts.bold,
+    fontSize: 13,
+    color: T.white,
   },
   caption: {
     flexDirection: 'row',

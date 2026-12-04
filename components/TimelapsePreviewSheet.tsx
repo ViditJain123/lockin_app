@@ -12,7 +12,6 @@ import Animated, { useSharedValue, useAnimatedStyle, withTiming, runOnJS } from 
 const SCREEN_HEIGHT = Dimensions.get('window').height;
 const DISMISS_THRESHOLD = 150;
 
-const MIN_PLAYABLE_DURATION = 240; // 4 minutes in seconds
 
 interface Props {
   visible: boolean;
@@ -22,7 +21,6 @@ interface Props {
 }
 
 export default function TimelapsePreviewSheet({ visible, videoUri, sessionDurationSeconds, onClose }: Props) {
-  const isTooShort = sessionDurationSeconds != null && sessionDurationSeconds < MIN_PLAYABLE_DURATION;
   const translateY = useSharedValue(0);
   const opacity = useSharedValue(0);
 
@@ -92,20 +90,11 @@ export default function TimelapsePreviewSheet({ visible, videoUri, sessionDurati
             <Ionicons name="close" size={22} color={T.ink} />
           </Pressable>
 
-          {isTooShort && (
-            <View style={styles.warningBanner}>
-              <Ionicons name="warning" size={16} color={T.orange} />
-              <Text style={styles.warningText}>
-                Recording under 4 min — timelapse won't play here. Save to gallery to view.
-              </Text>
-            </View>
-          )}
-
           <Video
             source={{ uri: videoUri }}
             style={styles.video}
             isLooping
-            shouldPlay={visible && !isTooShort}
+            shouldPlay={visible}
             resizeMode={ResizeMode.CONTAIN}
           />
 

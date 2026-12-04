@@ -15,7 +15,7 @@ import { usePrefsStore } from '@/store/usePrefsStore';
  * While a session is live the choice plays right away. Before it starts,
  * the sheet plays a preview that stops when you close it.
  */
-export default function FocusSoundPicker({ sessionActive }: { sessionActive: boolean }) {
+export default function FocusSoundPicker({ sessionActive, compact = false }: { sessionActive: boolean; compact?: boolean }) {
   const insets = useSafeAreaInsets();
   const focusSound = usePrefsStore((s) => s.focusSound);
   const setFocusSound = usePrefsStore((s) => s.setFocusSound);
@@ -42,13 +42,17 @@ export default function FocusSoundPicker({ sessionActive }: { sessionActive: boo
           optionSelect();
           setOpen(true);
         }}
-        style={({ pressed }) => [styles.pill, on && styles.pillOn, pressed && { transform: [{ scale: 0.96 }] }]}
+        style={({ pressed }) => [compact ? styles.round : styles.pill, on && styles.pillOn, pressed && { transform: [{ scale: 0.96 }] }]}
         accessibilityRole="button"
         accessibilityLabel={`Background sound: ${current.label}`}
       >
         <BlurView intensity={25} tint="dark" style={StyleSheet.absoluteFill} />
-        <Ionicons name={on ? 'musical-notes' : 'musical-notes-outline'} size={14} color={on ? T.orange : T.inkSoft} />
-        <Text style={[styles.pillText, on && { color: T.white }]}>{on ? current.label : 'Add sound'}</Text>
+        <Ionicons
+          name={on ? 'musical-notes' : 'musical-notes-outline'}
+          size={compact ? 19 : 14}
+          color={on ? T.orange : compact ? T.white : T.inkSoft}
+        />
+        {!compact && <Text style={[styles.pillText, on && { color: T.white }]}>{on ? current.label : 'Add sound'}</Text>}
       </Pressable>
 
       <Modal visible={open} transparent animationType="slide" onRequestClose={close} statusBarTranslucent>
@@ -95,6 +99,17 @@ const styles = StyleSheet.create({
     height: 34,
     paddingHorizontal: 13,
     borderRadius: 17,
+    overflow: 'hidden',
+    backgroundColor: 'rgba(14,14,14,0.35)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.14)',
+  },
+  round: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
     overflow: 'hidden',
     backgroundColor: 'rgba(14,14,14,0.35)',
     borderWidth: 1,

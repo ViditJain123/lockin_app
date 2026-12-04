@@ -189,7 +189,14 @@ export default function ProfileScreen() {
   const postStory = useCallback(
     (rec: Recording) => {
       if (!rec.videoUri) return;
-      postStoryRaw({ id: rec.id, videoUri: resolveUri(rec.videoUri), durationSeconds: rec.sessionDurationSeconds });
+      postStoryRaw({
+        id: rec.id,
+        videoUri: resolveUri(rec.videoUri),
+        durationSeconds: rec.sessionDurationSeconds,
+        tag: rec.tag,
+        note: rec.note,
+        music: rec.music,
+      });
     },
     [postStoryRaw]
   );
@@ -373,6 +380,9 @@ export default function ProfileScreen() {
         isMine: true,
         storyId: st.storyId,
         viewCount: st.viewCount,
+        tag: rec.tag,
+        note: rec.note,
+        music: rec.music,
       })),
     });
   };
@@ -393,6 +403,9 @@ export default function ProfileScreen() {
         videoUri: st.videoUrl,
         durationSeconds: st.durationSeconds,
         createdAt: st.createdAt,
+        tag: st.tag,
+        note: st.note,
+        music: st.music,
       }))
     );
     setViewer({ items, start: Math.max(0, items.findIndex((it) => it.userId === f.id)) });

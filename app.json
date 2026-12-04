@@ -24,6 +24,8 @@
       ],
       "icon": "./assets/images/icon.png",
       "infoPlist": {
+        "LSApplicationQueriesSchemes": ["instagram", "instagram-stories", "twitter"],
+        "NSAppleMusicUsageDescription": "Lockin Club uses Apple Music so you can add songs to your session stories.",
         "NSCameraUsageDescription": "Required for timelapse recording and to capture a photo at the end of your grind",
         "NSPhotoLibraryAddUsageDescription": "Save your grind timelapses and photo cards to your gallery",
         "NSPhotoLibraryUsageDescription": "Access your photos to save grind timelapses and photo cards",

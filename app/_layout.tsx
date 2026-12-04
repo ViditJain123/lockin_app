@@ -1,5 +1,6 @@
 import { BebasNeue_400Regular } from '@expo-google-fonts/bebas-neue';
 import { DMSans_700Bold } from '@expo-google-fonts/dm-sans';
+import { Fredoka_700Bold } from '@expo-google-fonts/fredoka';
 import {
   Inter_400Regular,
   Inter_500Medium,
@@ -101,6 +102,8 @@ export default function RootLayout() {
     ...FontAwesome.font,
     // DM Sans (wordmark)
     DMSans_700Bold,
+    // Fredoka ("Bubble" story text)
+    Fredoka_700Bold,
     // Quicksand font weights
     Quicksand_300Light,
     Quicksand_400Regular,
@@ -552,6 +555,10 @@ function RootLayoutNav() {
           <Stack.Screen name="stopwatch" options={{ headerShown: false, animation: 'slide_from_bottom' }} />
           <Stack.Screen name="photo-capture" options={{ headerShown: false, animation: 'fade', gestureEnabled: false }} />
           <Stack.Screen name="photo-preview" options={{ headerShown: false, animation: 'fade', gestureEnabled: false }} />
+          {/* Post-recording flow: edit → save → share */}
+          <Stack.Screen name="session-edit" options={{ headerShown: false, animation: 'fade', gestureEnabled: false }} />
+          <Stack.Screen name="session-save" options={{ headerShown: false, animation: 'slide_from_right', gestureEnabled: false }} />
+          <Stack.Screen name="session-share" options={{ headerShown: false, animation: 'fade', gestureEnabled: false }} />
         </Stack>
         <CrystalReceivedModal
           visible={!!firstPendingCrystal}

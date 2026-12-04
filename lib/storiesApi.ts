@@ -8,6 +8,7 @@
  */
 import * as FileSystem from 'expo-file-system/legacy';
 
+import type { StoryMusic } from './appleMusic';
 import { STORIES_API_URL, STORIES_CDN_URL } from './config';
 import { supabase } from './supabase';
 import { compressForStory } from './timelapseModule';
@@ -49,11 +50,21 @@ export interface PostedStory {
  * Shrinks the timelapse, uploads it straight to S3 and records the story.
  * `onProgress` receives 0..1 while the upload runs.
  */
+export interface StoryDetails {
+  tag?: string;
+  note?: string;
+  music?: StoryMusic;
+}
+
+/** Postgres "column does not exist": migration 010 not applied yet */
+export const isMissingColumn = (e: any) => e?.code === '42703' || /column .* does not exist/i.test(e?.message ?? '');
+
 export async function uploadStory(
   userId: string,
   localVideoUri: string,
   durationSeconds: number,
-  onProgress?: (fraction: number) => void
+  onProgress?: (fraction: number) => void,
+  details: StoryDetails = {}
 ): Promise<PostedStory> {
   // Smaller copy for sharing (about a third of the size). Falls back to the
   // original if the native exporter is missing or fails.
@@ -91,12 +102,22 @@ export async function uploadStory(
       throw new Error(`Upload failed (${result?.status ?? 'no response'})`);
     }
 
-    const { data, error } = await supabase
-      .from('stories')
-      .insert({ id: ticket.storyId, user_id: userId, video_path: ticket.videoPath, duration_seconds: Math.round(durationSeconds) })
-      .select('created_at')
-      .single();
-    if (error) throw error;
+    const row = { id: ticket.storyId, user_id: userId, video_path: ticket.videoPath, duration_seconds: Math.round(durationSeconds) };
+    const extras = {
+      ...(details.tag?.trim() ? { tag: details.tag.trim().slice(0, 32) } : {}),
+      ...(details.note?.trim() ? { note: details.note.trim().slice(0, 280) } : {}),
+      ...(details.music ? { music: details.music } : {}),
+    };
+    // Step down when the database predates migration 011 (music) or 010 (tag/note)
+    const { music: _music, ...withoutMusic } = extras as Record<string, unknown>;
+    const attempts = [{ ...row, ...extras }, { ...row, ...withoutMusic }, row];
+    let data: { created_at: string } | null = null;
+    let error: any = null;
+    for (const attempt of attempts) {
+      ({ data, error } = await supabase.from('stories').insert(attempt).select('created_at').single());
+      if (!(error && isMissingColumn(error))) break;
+    }
+    if (error || !data) throw error ?? new Error('Story not saved');
 
     return { storyId: ticket.storyId, createdAt: data.created_at as string };
   } catch (e) {
